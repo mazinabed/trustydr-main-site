@@ -1,0 +1,3 @@
+# #70 GOV-2.2: the owner is the code owner of every file. Branch protection on main requires the
+# code owner's review; this file protects itself (GitHub reads CODEOWNERS from the base branch).
+* @mazinabed
