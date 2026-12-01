@@ -1,0 +1,26 @@
+{
+  "ownerId": 53720598,
+  "maxCandidateDays": 7,
+  "recordsSince": null,
+  "singleBranch": true,
+  "projects": {},
+  "nonRuntime": [
+    "*.md",
+    "docs/**",
+    "README.txt"
+  ],
+  "tooling": [
+    ".github/**",
+    "scripts/**",
+    "test/**",
+    ".gitignore"
+  ],
+  "acceptedUnreleased": [
+    {
+      "path": ".firebaserc",
+      "reason": "2026-11-29 f65b222: no default Firebase project, explicit --project required (fail closed). CLI configuration only; ships with the next site release.",
+      "until": "2026-12-31"
+    }
+  ],
+  "$comment": "Single-branch repository (named exception, #70 correction): main only; every PR needs the owner's code-owner review (branch protection); release accountability is checked by branch-parity. nonRuntime and tooling are allow-lists; every other path is application."
+}
