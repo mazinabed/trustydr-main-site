@@ -6,7 +6,7 @@
 //   Closure mode (RELEASE_ID set): §7.8 for one production release: tag on main, records on main and master,
 //                 no unmerged records branch, master tree = main tree. Prints "Release <id>: CLOSED" or "OPEN".
 import fs from "node:fs";
-import { githubApi, loadConfig, parseRecordsBranch, pathClass, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, diffPaths, acceptedUnreleased, workflowViolations } from "./lifecycle.mjs";
+import { githubApi, loadConfig, parseRecordsBranch, pathClass, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, diffPaths, acceptedUnreleased, workflowViolations, recordsPresentOn } from "./lifecycle.mjs";
 
 const DAY = 86400000;
 async function listDir(api, dir, ref) {
@@ -48,7 +48,8 @@ export async function checkParity({ api, cfg, now = Date.now() }) {
   // P2 records branches merged into master
   for (const b of await refsUnder(api, "heads/release-records/")) {
     if (!parseRecordsBranch(b.name)) { v.push(`unexpected branch name ${b.name}`); continue; }
-    if (!(await isAncestor(api, b.sha, "master"))) v.push(`records branch ${b.name} is not merged into master`);
+    // Merged directly, or carried by a release-records-sync branch with byte-identical records.
+    if (!(await isAncestor(api, b.sha, "master")) && !(await recordsPresentOn(api, b.name, "master").catch(() => false))) v.push(`records branch ${b.name} is not merged into master`);
   }
   return checkReleaseAccountability({ api, cfg, now, v, info, parity: master.tree === main.tree });
 }

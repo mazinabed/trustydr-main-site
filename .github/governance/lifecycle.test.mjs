@@ -29,7 +29,7 @@ function model() {
 const resolve = (m, ref) => m.refs[ref] || m.tags[ref] || (m.commits[ref] ? ref : null);
 function ancestors(m, sha) { const s = new Set(); const st = [sha]; while (st.length) { const x = st.pop(); if (!x || s.has(x)) continue; s.add(x); st.push(...(m.commits[x]?.parents || [])); } return s; }
 function fakeApi(m) {
-  const commitObj = (sha) => { const c = m.commits[sha]; return c && { sha, parents: c.parents.map((p) => ({ sha: p })), commit: { tree: { sha: c.tree }, message: c.message, committer: { date: c.date } } }; };
+  const commitObj = (sha) => { const c = m.commits[sha]; return c && { sha, parents: c.parents.map((p) => ({ sha: p })), files: (m.commitFiles || {})[sha], commit: { tree: { sha: c.tree }, message: c.message, committer: { date: c.date } } }; };
   const route = (url) => {
     const u = url.replace(/^\/repos\/o\/r/, "").replace(/[?&]per_page=100/, "");
     let x;
@@ -42,6 +42,7 @@ function fakeApi(m) {
       const status = a === b ? "identical" : !behind.length ? "ahead" : !ahead.length ? "behind" : "diverged";
       return { status, ahead_by: ahead.length, behind_by: behind.length, commits: ahead.map(commitObj), files: (m.compareFiles[`${x[1]}...${x[2]}`] || []).map((f) => ({ filename: f })) };
     }
+    if ((x = /^\/git\/ref\/heads\/(.+)$/.exec(u))) return m.refs[x[1]] ? { object: { sha: m.refs[x[1]] } } : null;
     if ((x = /^\/git\/trees\/([^?]+)\?recursive=1$/.exec(u))) return { truncated: !!(m.truncated || {})[x[1]], tree: Object.entries((m.treesContent || {})[x[1]] || {}).map(([path, sha]) => ({ path, sha, type: "blob" })) };
     if ((x = /^\/pulls\/(\d+)\/files$/.exec(u))) return m.files[x[1]] || [];
     if ((x = /^\/pulls\/(\d+)\/reviews$/.exec(u))) return m.reviews[x[1]] || [];
@@ -95,7 +96,8 @@ test("path classes: allow-list, runtime by default", () => {
   for (const p of [".env", ".env.doctorapp-7e8b3", "firebase.json", ".firebaserc", "firestore.rules", "storage.rules", "firestore.indexes.json", "functions/package.json", "functions/src/a.js", "lib/main.dart", "functions/README.md"]) assert.equal(pathClass(p, CFG), "application", p);
   assert.equal(classAllows("non-runtime", ["docs/a.md", "firebase.json"], CFG).ok, false);
   assert.equal(globToRegExp("docs/**").test("docs/a/b.md"), true);
-  assert.deepEqual(parseRecordsBranch("release-records/staging/2026-11-30.16"), { env: "staging", id: "2026-11-30.16" });
+  assert.deepEqual(parseRecordsBranch("release-records/staging/2026-11-30.16"), { env: "staging", id: "2026-11-30.16", sync: false, source: "release-records/staging/2026-11-30.16" });
+  assert.deepEqual(parseRecordsBranch("release-records-sync/staging/2026-11-30.16"), { env: "staging", id: "2026-11-30.16", sync: true, source: "release-records/staging/2026-11-30.16" });
   assert.equal(parseRecordsBranch("records/staging/2026-11-30.16"), null);
 });
 
@@ -314,4 +316,32 @@ test("M3: this repository's branch-lifecycle.yml (when present) keeps the invari
   const f = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "workflows", "branch-lifecycle.yml");
   if (!fs.existsSync(f)) return;
   assert.deepEqual(workflowViolations("branch-lifecycle.yml", fs.readFileSync(f, "utf8")), []);
+});
+
+// ---------- live finding R-1: records sync branches (protected records branches cannot be updated behind a strict master) ----------
+const RP = "deploy/governance/releases/staging/2026-11-30.16.functions.json", RQ = "deploy/governance/releases/staging/2026-11-30.16.staging-release.json";
+function protectedRecordsBranch(m, blobs = { [RP]: "a".repeat(40), [RQ]: "b".repeat(40) }) {
+  m.add("PR0", ["M0"]); m.refs["release-records/staging/2026-11-30.16"] = "PR0";
+  m.commitFiles = { ...(m.commitFiles || {}), PR0: Object.entries(blobs).map(([filename, sha]) => ({ filename, sha, status: "added" })) };
+}
+function recordsSyncPr(m, files) {
+  const n = recordsPr(m, { files: files.map(([f]) => f) }); m.prs[n].head.ref = "release-records-sync/staging/2026-11-30.16";
+  m.files[n] = files.map(([filename, sha]) => ({ filename, sha, status: "added" })); return n;
+}
+test("records sync branch: byte-identical to the protected branch passes", async () => {
+  const m = model(); protectedRecordsBranch(m); const r = await run(m, recordsSyncPr(m, [[RP, "a".repeat(40)], [RQ, "b".repeat(40)]]));
+  assert.equal(r.pass, true, r.reason); assert.match(r.reason, /byte-identical/);
+});
+test("records sync branch: changed content, a missing or extra file, or no protected source fails", async () => {
+  let m = model(); protectedRecordsBranch(m); assert.equal((await run(m, recordsSyncPr(m, [[RP, "c".repeat(40)], [RQ, "b".repeat(40)]]))).pass, false, "changed blob");
+  m = model(); protectedRecordsBranch(m); assert.equal((await run(m, recordsSyncPr(m, [[RP, "a".repeat(40)]]))).pass, false, "missing file");
+  m = model(); protectedRecordsBranch(m, { [RP]: "a".repeat(40) }); assert.equal((await run(m, recordsSyncPr(m, [[RP, "a".repeat(40)], [RQ, "b".repeat(40)]]))).pass, false, "extra file");
+  m = model(); assert.match((await run(m, recordsSyncPr(m, [[RP, "a".repeat(40)]]))).reason, /not found/, "no protected source");
+});
+test("parity: a protected records branch whose records are on master byte-identically (via sync) counts as merged; different content does not", async () => {
+  const m = model(); protectedRecordsBranch(m);
+  m.contents["master:" + RP] = { sha: "a".repeat(40) }; m.contents["master:" + RQ] = { sha: "b".repeat(40) };
+  assert.doesNotMatch((await P(m)).violations.join(), /not merged/);
+  m.contents["master:" + RQ] = { sha: "d".repeat(40) };
+  assert.match((await P(m)).violations.join(), /not merged into master/);
 });

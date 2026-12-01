@@ -9,7 +9,7 @@
 //      Candidate/Class/Promotion in the head commit, PR body not edited after that approval, exclusivity,
 //      and the declared class allows every changed path.
 import fs from "node:fs";
-import { githubApi, loadConfig, parseTrailers, ownerDecision, parseRecordsBranch, classAllows, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, workflowViolations } from "./lifecycle.mjs";
+import { githubApi, loadConfig, parseTrailers, ownerDecision, parseRecordsBranch, classAllows, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, workflowViolations, protectedRecords } from "./lifecycle.mjs";
 
 export async function evaluate({ api, cfg, prNumber, evalSha, log = () => {} }) {
   const fail = (reason) => ({ pass: false, reason });
@@ -34,6 +34,15 @@ export async function evaluate({ api, cfg, prNumber, evalSha, log = () => {} }) 
     if (!files.length || bad.length) return fail(`class R: only added ${prefix}*.json files are allowed (offending: ${bad.map((f) => `${f.status} ${f.filename}`).join(", ") || "no files"})`);
     const head = await treeOf(api, evalSha);
     if (head.parents.length !== 1) return fail("class R: the records commit must have exactly one parent");
+    if (rb.sync) {
+      // Sync branch: exactly the protected branch's records, byte-identical (blob SHA), on top of master.
+      let want; try { want = await protectedRecords(api, rb.source); } catch (e) { return fail(`class R (sync): ${e.message}`); }
+      const got = Object.fromEntries(files.map((f) => [f.filename, f.sha]));
+      const keys = [...new Set([...Object.keys(want), ...Object.keys(got)])];
+      const diff = keys.filter((k) => want[k] !== got[k]);
+      if (diff.length) return fail(`class R (sync): files differ from protected ${rb.source}: ${diff.join(", ")}`);
+      if (!(await isAncestor(api, head.parents[0], "master"))) return fail("class R (sync): the sync commit's parent is not on master");
+    }
     for (const f of files) {
       const blob = await api.get(`/repos/${api.repo}/contents/${encodeURI(f.filename)}?ref=${evalSha}`);
       let j; try { j = JSON.parse(Buffer.from(blob.content, "base64").toString("utf8")); } catch { return fail(`class R: ${f.filename} is not valid JSON`); }
@@ -46,7 +55,7 @@ export async function evaluate({ api, cfg, prNumber, evalSha, log = () => {} }) 
       const src = j.commit ?? j.commit_sha;
       if (!(await isAncestor(api, head.parents[0], "master")) && head.parents[0] !== src) return fail("class R: the records commit's parent is neither on master nor the record's source commit");
     }
-    return { pass: true, reason: `class R: records ${rb.env}/${rb.id} (${files.length} added files)` };
+    return { pass: true, reason: `class R: records ${rb.env}/${rb.id} (${files.length} added files${rb.sync ? `, byte-identical to protected ${rb.source}` : ""})` };
   }
 
   // ---- class S ----
@@ -110,11 +119,8 @@ async function main() {
   try { result = await evaluate({ api, cfg: loadConfig(), prNumber, evalSha, log: console.log }); }
   catch (e) { result = { pass: false, reason: `error (fail-closed): ${e.message}` }; }
   console.log(`${result.pass ? "PASS" : "FAIL"}: ${result.reason}`);
-  // Commit status on the evaluated head SHA (same verdict as this job's check run; see AT-23).
-  try {
-    await api.post(`/repos/${api.repo}/statuses/${evalSha}`, { state: result.pass ? "success" : "failure", context: "master-gate",
-      description: result.reason.slice(0, 140), target_url: `${process.env.GITHUB_SERVER_URL}/${api.repo}/actions/runs/${process.env.GITHUB_RUN_ID}` });
-  } catch (e) { console.log(`status not posted: ${e.message}`); if (result.pass) result = { pass: false, reason: "status could not be posted (fail-closed)" }; }
+  // The verdict is this job's check run `master-gate` (GitHub Actions, app 15368), which GitHub attaches to the PR head
+  // SHA (AT-23, verified live 2026-12-01). No commit status is posted: a status is a second, forgeable signal (#138 K1).
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### master-gate: ${result.pass ? "PASS" : "FAIL"}\n\n${result.reason}\n\nSHA \`${evalSha}\`, triggered by ${process.env.GITHUB_TRIGGERING_ACTOR} (attempt ${process.env.GITHUB_RUN_ATTEMPT})\n`);
   process.exit(result.pass ? 0 : 1);
 }
