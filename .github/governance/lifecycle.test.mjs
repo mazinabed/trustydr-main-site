@@ -345,3 +345,16 @@ test("parity: a protected records branch whose records are on master byte-identi
   m.contents["master:" + RQ] = { sha: "d".repeat(40) };
   assert.match((await P(m)).violations.join(), /not merged into master/);
 });
+
+// ---------- #138 R2-1: no other workflow may produce a check run named master-gate ----------
+test("R2-1: any workflow other than branch-lifecycle.yml that names a job master-gate (any spelling) is flagged", () => {
+  const base = "on: pull_request\npermissions:\n  contents: read\njobs:\n";
+  for (const j of ["  master-gate:\n    runs-on: ubuntu-latest\n", "  x:\n    name: master-gate\n", "  x:\n    name: Master Gate\n", "  x:\n    name: ${{ 'master_gate' }}\n", "  MASTER-GATE-2:\n"])
+    assert.ok(workflowViolations("ci.yml", base + j).some((x) => /master-gate/.test(x)), j);
+  assert.deepEqual(workflowViolations("ci.yml", base + "  tests:\n    runs-on: ubuntu-latest\n"), []);
+});
+test("R2-1: the gate refuses an owner-approved PR whose workflow adds a master-gate job", async () => {
+  const m = model(); const n = candidatePr(m, { files: [".github/workflows/ci.yml"], msg: TR("GOV70C", "tooling") });
+  m.contents["H1:.github/workflows/ci.yml"] = { content: Buffer.from("on: pull_request\npermissions:\n  contents: read\njobs:\n  master-gate:\n    runs-on: ubuntu-latest\n").toString("base64") };
+  const r = await run(m, n); assert.equal(r.pass, false); assert.match(r.reason, /master-gate/);
+});

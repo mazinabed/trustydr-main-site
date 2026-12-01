@@ -183,6 +183,9 @@ export function workflowViolations(name, text) {
     if (/uses:\s*[^@\s]+@(?![0-9a-f]{40}\b)/.test(t)) v.push(`${name}: actions must be pinned to full commit SHAs`);
     return v;
   }
+  // #138 R2-1: the required signal is the Actions check run named `master-gate`; no other workflow may produce a
+  // job whose id or name contains it (case-insensitive, any spelling with - _ or space; expressions included).
+  if (/master[\s_-]*gate/i.test(t)) v.push(`${name}: mentions a "master-gate" job id or name (only branch-lifecycle.yml may)`);
   if (!/^permissions\s*:/m.test(t)) v.push(`${name}: no top-level permissions block (repository-default token rights)`);
   if (/\bstatuses\s*:\s*write\b|\bchecks\s*:\s*write\b|\bwrite-all\b/.test(t)) v.push(`${name}: requests statuses/checks write or write-all (only branch-lifecycle.yml may)`);
   return v;
