@@ -358,3 +358,14 @@ test("R2-1: the gate refuses an owner-approved PR whose workflow adds a master-g
   m.contents["H1:.github/workflows/ci.yml"] = { content: Buffer.from("on: pull_request\npermissions:\n  contents: read\njobs:\n  master-gate:\n    runs-on: ubuntu-latest\n").toString("base64") };
   const r = await run(m, n); assert.equal(r.pass, false); assert.match(r.reason, /master-gate/);
 });
+
+// ---------- live finding S2 (AT-10): verify-closure must accept records present byte-identically (same rule as P2) ----------
+test("verify-closure: production records merged via a duplicate/sync branch (byte-identical, not an ancestor) count as merged; different content does not", async () => {
+  const P1 = "deploy/governance/releases/production/2026-11-30.1.production-release.json";
+  const mk = (masterBlob) => { const m = model(); m.tags["release/production/2026-11-30.1"] = "M0";
+    for (const r of ["main", "master"]) m.contents[`${r}:deploy/governance/releases/production`] = [{ name: "2026-11-30.1.production-release.json" }];
+    m.add("PB", ["M0"]); m.refs["release-records/production/2026-11-30.1"] = "PB"; m.commitFiles = { PB: [{ filename: P1, sha: "e".repeat(40), status: "added" }] };
+    m.contents["master:" + P1] = { sha: masterBlob }; return m; };
+  let c = await checkClosure({ api: fakeApi(mk("e".repeat(40))), releaseId: "2026-11-30.1" }); assert.equal(c.closed, true, c.violations.join());
+  c = await checkClosure({ api: fakeApi(mk("f".repeat(40))), releaseId: "2026-11-30.1" }); assert.equal(c.closed, false); assert.match(c.violations.join(), /not merged/);
+});
