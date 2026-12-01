@@ -1,0 +1,81 @@
+# TrustyDr branch lifecycle (#70 correction, GOV70C). Identical in every repository; added by the owner (the bot has
+# no `workflow` scope).
+#   master-gate   required pre-merge check for PRs into master. pull_request_target: this file and the gate script
+#                 come from master (the base), never from the PR; PR code is never checked out or executed; API only.
+#                 After the owner approves a PR, the bot re-runs this run (`gh run rerun <id>`); the gate re-reads the
+#                 PR's current state and refuses any SHA that is not the current head.
+#   branch-parity divergence / records / tag checks on push to master and main, daily (from main) and on demand;
+#                 with input release_id it verifies §7.8 closure of that production release.
+name: branch-lifecycle
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [master, main]
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: 'Production release id to verify for closure (empty = parity check)'
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: branch-lifecycle-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  master-gate:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: master
+          sparse-checkout: .github/governance
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: master-gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRUSTYDR_LIFECYCLE_RUN: master-gate
+        run: node .github/governance/master-gate.mjs
+
+  branch-parity:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          sparse-checkout: .github/governance
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: gate and parity unit tests (offline)
+        run: node --test .github/governance/lifecycle.test.mjs
+      - name: branch-parity
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRUSTYDR_LIFECYCLE_RUN: branch-parity
+          RELEASE_ID: ${{ github.event.inputs.release_id }}
+        run: node .github/governance/branch-parity.mjs
