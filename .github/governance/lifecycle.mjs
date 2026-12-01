@@ -135,12 +135,33 @@ export async function diffPaths(api, refA, refB) {
   const out = [];
   for (const [p, s] of b) if (a.get(p) !== s) out.push(p);
   for (const p of a.keys()) if (!b.has(p)) out.push(p);
-  return out.sort();
+  out.sort();
+  out.blobsB = b; // blob SHA of each path in refB (for content-pinned exceptions)
+  return out;
 }
-// Owner-approved, expiring exceptions for runtime paths promoted to main but not yet released (gate-config.json
-// "acceptedUnreleased": [{ "path": "...", "reason": "...", "until": "YYYY-MM-DD" }]).
-export function acceptedUnreleased(p, cfg, now = Date.now()) {
-  return (cfg.acceptedUnreleased || []).some((e) => e.path === p && e.reason && Date.parse(`${e.until}T23:59:59Z`) >= now);
+// Owner-approved, expiring, CONTENT-PINNED exceptions for runtime paths promoted to main but not yet released
+// (gate-config.json "acceptedUnreleased": [{ path, blob, reason, until, approvedBy, approvedAt }]). An entry
+// applies only while main's blob at that path equals `blob`; any other content is flagged again (#138 K3).
+export function acceptedUnreleased(p, cfg, now = Date.now(), blob = null) {
+  return (cfg.acceptedUnreleased || []).some((e) => e.path === p && e.reason && e.approvedBy && e.approvedAt &&
+    /^[0-9a-f]{40}$/.test(String(e.blob)) && e.blob === blob && Date.parse(`${e.until}T23:59:59Z`) >= now);
+}
+
+// Invariant (#138 K2): only branch-lifecycle.yml (base-branch code) may hold statuses/checks write; every other
+// workflow must declare top-level permissions (no repository-default token rights) and never request those
+// scopes or write-all. branch-lifecycle.yml itself must never check out or install PR code (#138 M3).
+export function workflowViolations(name, text) {
+  const v = []; const t = String(text || "");
+  if (name === "branch-lifecycle.yml") {
+    if (/github\.event\.pull_request\.head|github\.head_ref/.test(t)) v.push(`${name}: references the PR head (branch-controlled code) in the workflow`);
+    if (/\bnpm (install|ci)\b|\byarn\b|\bpnpm\b/.test(t)) v.push(`${name}: installs packages`);
+    if (/^\s*pull_request(_review)?\s*:/m.test(t)) v.push(`${name}: pull_request/pull_request_review triggers run branch-controlled workflow code`);
+    if (/uses:\s*[^@\s]+@(?![0-9a-f]{40}\b)/.test(t)) v.push(`${name}: actions must be pinned to full commit SHAs`);
+    return v;
+  }
+  if (!/^permissions\s*:/m.test(t)) v.push(`${name}: no top-level permissions block (repository-default token rights)`);
+  if (/\bstatuses\s*:\s*write\b|\bchecks\s*:\s*write\b|\bwrite-all\b/.test(t)) v.push(`${name}: requests statuses/checks write or write-all (only branch-lifecycle.yml may)`);
+  return v;
 }
 export async function isAncestor(api, ancestor, descendant) {
   if (ancestor === descendant) return true;

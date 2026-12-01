@@ -9,7 +9,7 @@
 //      Candidate/Class/Promotion in the head commit, PR body not edited after that approval, exclusivity,
 //      and the declared class allows every changed path.
 import fs from "node:fs";
-import { githubApi, loadConfig, parseTrailers, ownerDecision, parseRecordsBranch, classAllows, treeOf, isAncestor, masterOnlyMerges, mergedPrClass } from "./lifecycle.mjs";
+import { githubApi, loadConfig, parseTrailers, ownerDecision, parseRecordsBranch, classAllows, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, workflowViolations } from "./lifecycle.mjs";
 
 export async function evaluate({ api, cfg, prNumber, evalSha, log = () => {} }) {
   const fail = (reason) => ({ pass: false, reason });
@@ -71,10 +71,18 @@ export async function evaluate({ api, cfg, prNumber, evalSha, log = () => {} }) 
   const g = await api.graphql("query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){lastEditedAt}}}", { o: owner, n: name, p: Number(prNumber) });
   const edited = g.repository.pullRequest.lastEditedAt;
   if (edited && Date.parse(edited) >= Date.parse(d.submitted_at)) return fail(`class C: PR description edited (${edited}) at/after the owner approval (${d.submitted_at}); re-approval required`);
-  // Promotion issue must exist, be an issue (not a PR) and be open.
+  // Promotion issue: this repository or an allow-listed governance repository (#138 M1); must be an open issue.
   const prRepo = trailers.promotion.repo || api.repo;
+  if (prRepo !== api.repo && !(cfg.promotionRepos || []).includes(prRepo)) return fail(`class C: Promotion repository ${prRepo} is not allowed (gate-config promotionRepos)`);
   const issue = await api.get(`/repos/${prRepo}/issues/${trailers.promotion.number}`);
   if (!issue || issue.pull_request || issue.state !== "open") return fail(`class C: Promotion ${prRepo}#${trailers.promotion.number} is not an open issue`);
+  // Workflow invariant (#138 K2): every added or changed workflow in the PR must keep it, even when approved.
+  for (const f of files.filter((x) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(x.filename) && x.status !== "removed")) {
+    const blob = await api.get(`/repos/${api.repo}/contents/${encodeURI(f.filename)}?ref=${evalSha}`);
+    if (!blob) return fail(`class C: cannot read ${f.filename}`);
+    const wv = workflowViolations(f.filename.split("/").pop(), Buffer.from(blob.content, "base64").toString("utf8"));
+    if (wv.length) return fail(`class C: workflow invariant: ${wv.join("; ")}`);
+  }
   // Declared class must allow every changed path.
   const ca = classAllows(trailers.cls, paths, cfg);
   if (!ca.ok) return fail(`class C: Class ${trailers.cls} does not allow: ${ca.bad.slice(0, 10).join(", ")}${ca.bad.length > 10 ? " …" : ""}`);

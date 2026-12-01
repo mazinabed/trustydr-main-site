@@ -2,12 +2,15 @@
 // A fake GitHub API models commits, refs, PRs, reviews, issues and contents; no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseTrailers, ownerDecision, pathClass, classAllows, globToRegExp, parseRecordsBranch } from "./lifecycle.mjs";
+import { parseTrailers, ownerDecision, pathClass, classAllows, globToRegExp, parseRecordsBranch, workflowViolations } from "./lifecycle.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { evaluate } from "./master-gate.mjs";
 import { checkParity, checkClosure } from "./branch-parity.mjs";
 
 const OWNER = 53720598, BOT = 362606205;
-const CFG = { ownerId: OWNER, maxCandidateDays: 7, recordsSince: "2026-11-30",
+const CFG = { ownerId: OWNER, maxCandidateDays: 7, recordsSince: "2026-11-30", promotionRepos: ["mazinabed/doctor_functions"],
   projects: { staging: ["trustydr-healthcare-staging"], production: ["doctorapp-7e8b3"] },
   nonRuntime: ["docs/**", "qa/**", "*.md", "deploy/governance/releases/**"],
   tooling: [".github/**", "scripts/governance/**", "tool/governance/**", "deploy/governance/*.json"] };
@@ -158,7 +161,9 @@ test("AT-20: hotfix during an active candidate: blocked unless it joins the cand
 });
 test("AT-14/15: workflow changes only as an owner-approved class C", async () => {
   let m = model(); let n = candidatePr(m, { files: [".github/workflows/ci.yml"], approve: false }); assert.equal((await run(m, n)).pass, false);
-  m = model(); n = candidatePr(m, { files: [".github/workflows/spoof.yml"], msg: TR("GOV70C", "tooling") }); assert.equal((await run(m, n)).pass, true, "owner-approved is the only path");
+  m = model(); n = candidatePr(m, { files: [".github/workflows/other.yml"], msg: TR("GOV70C", "tooling") });
+  m.contents["H1:.github/workflows/other.yml"] = { content: Buffer.from("on: push\npermissions:\n  contents: read\njobs: {}\n").toString("base64") };
+  assert.equal((await run(m, n)).pass, true, "owner-approved (and invariant-respecting) is the only path");
 });
 
 // ---------- class R ----------
@@ -244,14 +249,17 @@ test("parity: promoted runtime content not released within the maximum age is fl
   m.treesContent = { T0: { "functions/src/a.js": "b1", "docs/x.md": "d1" }, "t-MR": { "functions/src/a.js": "b2", "docs/x.md": "d2" } }; m.contents["main:deploy/governance/releases/production"] = [];
   assert.match((await P(m)).violations.join(), /not released/);
 });
-test("parity: an owner exception with a reason and a future expiry suppresses a runtime path; expired or reasonless does not", async () => {
-  const mk = () => { const m = model(); m.tags["release/production/2026-11-29.1"] = "M0"; m.add("MR", ["M0"], { date: day(9) }); m.refs.main = "MR"; m.refs.master = "MR";
-    m.treesContent = { T0: { "functions/package.json": "p1" }, "t-MR": { "functions/package.json": "p2" } }; m.contents["main:deploy/governance/releases/production"] = []; return m; };
-  const ok = { ...CFG, acceptedUnreleased: [{ path: "functions/package.json", reason: "deploy guard; ships with the next functions release", until: "2026-12-31" }] };
-  assert.deepEqual((await checkParity({ api: fakeApi(mk()), cfg: ok, now: NOW })).violations, []);
-  for (const e of [{ reason: "x", until: "2026-12-01" }, { reason: "", until: "2026-12-31" }]) {
-    const c = { ...CFG, acceptedUnreleased: [{ path: "functions/package.json", ...e }] };
-    assert.match((await checkParity({ api: fakeApi(mk()), cfg: c, now: NOW })).violations.join(), /not released/, JSON.stringify(e));
+const B1 = "1".repeat(40), B2 = "2".repeat(40), B3 = "3".repeat(40);
+const EXC = (over = {}) => ({ path: "functions/package.json", blob: B2, reason: "deploy guard; ships with the next functions release", until: "2026-12-31", approvedBy: "mazinabed", approvedAt: "2026-12-01", ...over });
+const mkExc = (mainBlob = B2) => { const m = model(); m.tags["release/production/2026-11-29.1"] = "M0"; m.add("MR", ["M0"], { date: day(9) }); m.refs.main = "MR"; m.refs.master = "MR";
+  m.treesContent = { T0: { "functions/package.json": B1 }, "t-MR": { "functions/package.json": mainBlob } }; m.contents["main:deploy/governance/releases/production"] = []; return m; };
+test("parity: a content-pinned owner exception (blob, reason, approval, future expiry) suppresses that exact content", async () => {
+  assert.deepEqual((await checkParity({ api: fakeApi(mkExc()), cfg: { ...CFG, acceptedUnreleased: [EXC()] }, now: NOW })).violations, []);
+});
+test("AT-26: an excepted path whose content changed on main is flagged again; expired / reasonless / unapproved / unpinned entries never apply", async () => {
+  assert.match((await checkParity({ api: fakeApi(mkExc(B3)), cfg: { ...CFG, acceptedUnreleased: [EXC()] }, now: NOW })).violations.join(), /not released/);
+  for (const bad of [{ until: "2026-12-01" }, { reason: "" }, { approvedBy: "" }, { approvedAt: "" }, { blob: undefined }, { blob: "abc" }]) {
+    assert.match((await checkParity({ api: fakeApi(mkExc()), cfg: { ...CFG, acceptedUnreleased: [EXC(bad)] }, now: NOW })).violations.join(), /not released/, JSON.stringify(bad));
   }
 });
 test("parity: a truncated tree fails closed (no silent partial diff)", async () => {
@@ -262,10 +270,48 @@ test("parity: a truncated tree fails closed (no silent partial diff)", async () 
 test("single-branch (website): only release accountability applies; master is never read", async () => {
   const site = { ...CFG, singleBranch: true, recordsSince: null };
   const m = model(); delete m.refs.master; m.tags["release/production/2026-11-15.3"] = "M0"; m.add("S1", ["M0"], { date: day(9) }); m.refs.main = "S1";
-  m.treesContent = { T0: { ".firebaserc": "a", "index.html": "h1" }, "t-S1": { ".firebaserc": "b", "index.html": "h1", ".github/CODEOWNERS": "c" } };
+  m.treesContent = { T0: { ".firebaserc": "a".repeat(40), "index.html": "h1" }, "t-S1": { ".firebaserc": "b".repeat(40), "index.html": "h1", ".github/CODEOWNERS": "c" } };
   let r = await checkParity({ api: fakeApi(m), cfg: site, now: NOW });
   assert.match(r.violations.join(), /not released/); assert.match(r.violations.join(), /firebaserc/);
-  r = await checkParity({ api: fakeApi(m), cfg: { ...site, acceptedUnreleased: [{ path: ".firebaserc", reason: "fail-closed default project", until: "2026-12-31" }] }, now: NOW });
+  r = await checkParity({ api: fakeApi(m), cfg: { ...site, acceptedUnreleased: [{ path: ".firebaserc", blob: "b".repeat(40), reason: "fail-closed default project", until: "2026-12-31", approvedBy: "mazinabed", approvedAt: "2026-12-01" }] }, now: NOW });
   assert.deepEqual(r.violations, []);
   assert.equal((await checkClosure({ api: fakeApi(m), releaseId: "2026-11-15.3", cfg: site })).closed, true);
+});
+
+// ---------- #138 code review: K2 workflow invariant, M1 promotion allow-list, M3 workflow self-check ----------
+const WF_OK = "name: ci\non:\n  push:\npermissions:\n  contents: read\njobs: {}\n";
+test("AT-25: workflow invariant: statuses/checks write or write-all or no top-level permissions are flagged outside branch-lifecycle.yml", () => {
+  assert.deepEqual(workflowViolations("ci.yml", WF_OK), []);
+  assert.equal(workflowViolations("ci.yml", WF_OK + "    permissions:\n      statuses: write\n").length, 1);
+  assert.equal(workflowViolations("x.yml", WF_OK.replace("contents: read", "checks: write")).length, 1);
+  assert.equal(workflowViolations("x.yml", "on: push\npermissions: write-all\n").length, 1);
+  assert.equal(workflowViolations("x.yml", "on: push\njobs: {}\n").length, 1, "no permissions block");
+  assert.ok(workflowViolations("branch-lifecycle.yml", "on:\n  pull_request:\n").length >= 1);
+  assert.ok(workflowViolations("branch-lifecycle.yml", "steps:\n  - uses: actions/checkout@v4\n").length >= 1, "tag-pinned action");
+  assert.ok(workflowViolations("branch-lifecycle.yml", "run: npm ci\n").length >= 1);
+  assert.ok(workflowViolations("branch-lifecycle.yml", "ref: ${{ github.event.pull_request.head.sha }}\n").length >= 1);
+});
+test("AT-25: the gate refuses an owner-approved PR adding a workflow with statuses: write", async () => {
+  const m = model(); const n = candidatePr(m, { files: [".github/workflows/spoof.yml"], msg: TR("GOV70C", "tooling") });
+  m.files[n][0].status = "added";
+  m.contents["H1:.github/workflows/spoof.yml"] = { content: Buffer.from("on: push\npermissions:\n  statuses: write\n").toString("base64") };
+  const r = await run(m, n); assert.equal(r.pass, false); assert.match(r.reason, /workflow invariant/);
+  m.contents["H1:.github/workflows/spoof.yml"] = { content: Buffer.from(WF_OK).toString("base64") };
+  assert.equal((await run(m, n)).pass, true);
+});
+test("AT-25: parity flags a workflow on master or main that breaks the invariant", async () => {
+  const m = model(); m.contents["master:.github/workflows"] = [{ name: "ci.yml" }]; m.contents["master:.github/workflows/ci.yml"] = { content: Buffer.from("on: push\njobs: {}\n").toString("base64") };
+  assert.match((await P(m)).violations.join(), /master: ci.yml: no top-level permissions/);
+});
+test("M1: Promotion in a repository outside the allow-list fails; the allow-listed governance repository passes", async () => {
+  let m = model(); let n = candidatePr(m, { msg: TR("GOV70C", "tooling", "someone/public-repo#1") }); m.issues[1] = { state: "open" };
+  assert.match((await run(m, n)).reason, /not allowed/);
+  m = model(); n = candidatePr(m, { msg: TR("GOV70C", "tooling", "mazinabed/doctor_functions#70") });
+  const api = fakeApi(m); const get = api.get.bind(api); api.get = async (u) => (u === "/repos/mazinabed/doctor_functions/issues/70" ? { state: "open" } : get(u));
+  const r = await evaluate({ api, cfg: CFG, prNumber: n, evalSha: "H1" }); assert.equal(r.pass, true, r.reason);
+});
+test("M3: this repository's branch-lifecycle.yml (when present) keeps the invariant", () => {
+  const f = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "workflows", "branch-lifecycle.yml");
+  if (!fs.existsSync(f)) return;
+  assert.deepEqual(workflowViolations("branch-lifecycle.yml", fs.readFileSync(f, "utf8")), []);
 });

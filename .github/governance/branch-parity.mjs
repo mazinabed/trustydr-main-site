@@ -6,7 +6,7 @@
 //   Closure mode (RELEASE_ID set): §7.8 for one production release: tag on main, records on main and master,
 //                 no unmerged records branch, master tree = main tree. Prints "Release <id>: CLOSED" or "OPEN".
 import fs from "node:fs";
-import { githubApi, loadConfig, parseRecordsBranch, pathClass, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, diffPaths, acceptedUnreleased } from "./lifecycle.mjs";
+import { githubApi, loadConfig, parseRecordsBranch, pathClass, treeOf, isAncestor, masterOnlyMerges, mergedPrClass, diffPaths, acceptedUnreleased, workflowViolations } from "./lifecycle.mjs";
 
 const DAY = 86400000;
 async function listDir(api, dir, ref) {
@@ -68,9 +68,11 @@ async function checkReleaseAccountability({ api, cfg, now, v, info, parity }) {
     const latest = all.map((t) => t.name).sort().pop();
     const t = all.find((x) => x.name === latest);
     const tc = await tagCommit(api, t);
-    const all_ = (await diffPaths(api, tc, "main")).filter((p) => pathClass(p, cfg) === "application");
-    const accepted = all_.filter((p) => acceptedUnreleased(p, cfg, now));
-    const runtime = all_.filter((p) => !acceptedUnreleased(p, cfg, now));
+    const diff = await diffPaths(api, tc, "main");
+    const all_ = diff.filter((p) => pathClass(p, cfg) === "application");
+    const ok = (p) => acceptedUnreleased(p, cfg, now, diff.blobsB.get(p) || null);
+    const accepted = all_.filter(ok);
+    const runtime = all_.filter((p) => !ok(p));
     if (accepted.length) info.push(`accepted unreleased runtime paths on main (owner exception, expiring): ${accepted.join(", ")}`);
     if (runtime.length) {
       const cmp = await api.get(`/repos/${api.repo}/compare/${tc}...main`);
@@ -78,6 +80,14 @@ async function checkReleaseAccountability({ api, cfg, now, v, info, parity }) {
       const age = (now - oldest) / DAY;
       info.push(`main has ${runtime.length} runtime file(s) not yet in ${latest} (${age.toFixed(1)} days)`);
       if (age > cfg.maxCandidateDays) v.push(`promoted runtime content not released for ${age.toFixed(1)} days: ${runtime.slice(0, 5).join(", ")}${runtime.length > 5 ? " …" : ""}`);
+    }
+  }
+  // P5 workflow invariant (#138 K2) on every branch that runs workflows from its own content.
+  for (const ref of cfg.singleBranch ? ["main"] : ["master", "main"]) {
+    const list = await api.get(`/repos/${api.repo}/contents/.github/workflows?ref=${ref}`);
+    for (const f of Array.isArray(list) ? list.filter((x) => /.ya?ml$/.test(x.name)) : []) {
+      const b = await api.get(`/repos/${api.repo}/contents/.github/workflows/${f.name}?ref=${ref}`);
+      for (const x of workflowViolations(f.name, b ? Buffer.from(b.content, "base64").toString("utf8") : "")) v.push(`${ref}: ${x}`);
     }
   }
   return { violations: v, info, parity };
