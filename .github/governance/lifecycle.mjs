@@ -111,9 +111,33 @@ export function ownerDecision(reviews, ownerId) {
   return mine[mine.length - 1] || null;
 }
 
+// Protected records branch (created by the trusted release workflow), or a bot "sync" branch that carries the same
+// records onto the current master (protected branches cannot be updated, so they go stale behind a strict master).
 export function parseRecordsBranch(ref) {
-  const m = /^release-records\/(staging|production)\/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+)$/.exec(ref || "");
-  return m ? { env: m[1], id: m[2] } : null;
+  const m = /^release-records(-sync)?\/(staging|production)\/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+)$/.exec(ref || "");
+  return m ? { env: m[2], id: m[3], sync: !!m[1], source: `release-records/${m[2]}/${m[3]}` } : null;
+}
+
+// The records a protected release-records branch adds: { path: blobSha } of its single records commit (fail-closed).
+export async function protectedRecords(api, source) {
+  const ref = await api.get(`/repos/${api.repo}/git/ref/heads/${source}`);
+  if (!ref) throw new Error(`protected records branch ${source} not found`);
+  const c = await api.get(`/repos/${api.repo}/commits/${ref.object.sha}`);
+  if (!c || c.parents.length !== 1) throw new Error(`${source}: the records commit must have exactly one parent`);
+  const out = {};
+  for (const f of c.files || []) { if (f.status !== "added") throw new Error(`${source}: ${f.filename} is not an addition`); out[f.filename] = f.sha; }
+  if (!Object.keys(out).length) throw new Error(`${source}: no records`);
+  return out;
+}
+
+// True when every record of a protected branch is on `ref` with identical content (merged directly or via a sync branch).
+export async function recordsPresentOn(api, source, ref) {
+  const want = await protectedRecords(api, source);
+  for (const [p, sha] of Object.entries(want)) {
+    const b = await api.get(`/repos/${api.repo}/contents/${encodeURI(p)}?ref=${encodeURIComponent(ref)}`);
+    if (!b || b.sha !== sha) return false;
+  }
+  return true;
 }
 
 // ---------- repository queries ----------
@@ -159,6 +183,9 @@ export function workflowViolations(name, text) {
     if (/uses:\s*[^@\s]+@(?![0-9a-f]{40}\b)/.test(t)) v.push(`${name}: actions must be pinned to full commit SHAs`);
     return v;
   }
+  // #138 R2-1: the required signal is the Actions check run named `master-gate`; no other workflow may produce a
+  // job whose id or name contains it (case-insensitive, any spelling with - _ or space; expressions included).
+  if (/master[\s_-]*gate/i.test(t)) v.push(`${name}: mentions a "master-gate" job id or name (only branch-lifecycle.yml may)`);
   if (!/^permissions\s*:/m.test(t)) v.push(`${name}: no top-level permissions block (repository-default token rights)`);
   if (/\bstatuses\s*:\s*write\b|\bchecks\s*:\s*write\b|\bwrite-all\b/.test(t)) v.push(`${name}: requests statuses/checks write or write-all (only branch-lifecycle.yml may)`);
   return v;
