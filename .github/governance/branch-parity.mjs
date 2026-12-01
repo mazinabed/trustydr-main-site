@@ -106,7 +106,8 @@ export async function checkClosure({ api, releaseId, cfg = {} }) {
     if (!names.some((n) => n.startsWith(`${releaseId}.`))) v.push(`records not on ${ref}`);
   }
   const rb = (await refsUnder(api, `heads/release-records/production/${releaseId}`)).find((b) => b.name === `release-records/production/${releaseId}`);
-  if (rb && !(await isAncestor(api, rb.sha, "master"))) v.push("records branch not merged into master");
+  // Same rule as parity P2: merged directly, or its records present on master byte-identically (duplicate/sync branch).
+  if (rb && !(await isAncestor(api, rb.sha, "master")) && !(await recordsPresentOn(api, rb.name, "master").catch(() => false))) v.push("records branch not merged into master");
   const master = await treeOf(api, "master"), main = await treeOf(api, "main");
   if (master.tree !== main.tree) v.push("master tree != main tree (parity, §3 step 10)");
   return { closed: v.length === 0, violations: v };
